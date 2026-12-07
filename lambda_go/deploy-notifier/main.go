@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-lambda-go/lambda"
@@ -17,15 +18,50 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 )
 
-// ── リトライ / ログ ───────────────────────────────────────────
+// ── リトライ / ログ / メトリクス ──────────────────────────────
 
-// RetryOperation はリトライのログ・計測に使う操作名。
-const RetryOperation = "Publish"
+const (
+	// RetryOperation はリトライのログ・計測に使う操作名。
+	RetryOperation = "Publish"
+	// DefaultMetricsNamespace は METRICS_NAMESPACE 未設定時に使う名前空間。
+	DefaultMetricsNamespace = "AwsCicdEcsPipeline/DeployNotifier"
+	// handlerDimension は全メトリクスに付与するディメンション値。
+	// ディメンションは値の種類ごとに課金対象のメトリクスが増えるため、
+	// 固定値ひとつに絞る。可変の値は SetProperty で持たせること。
+	handlerDimension = "deploy-notifier"
+)
 
 // retrier は SNS Publish に使うリトライ実行器（retry.go を参照）。
 // 値型なので、フックを差すときは呼び出しごとにコピーする。
 // テストからは Sleep / Config を差し替えて実待機ゼロにできる。
 var retrier = NewRetrier()
+
+// newHandlerMetrics はテストから差し替えられるようにした生成関数。
+var newHandlerMetrics = newMetrics
+
+// newMetrics は環境変数を見てメトリクスを組み立てる。
+//
+// 名前空間が不正でも本処理は止めない。メトリクスは副次処理であり、
+// デプロイ通知そのものを落とすほうが害が大きいため、既定値へ倒して継続する。
+func newMetrics(logger *slog.Logger) *Metrics {
+	dims := map[string]string{"Handler": handlerDimension}
+
+	ns := strings.TrimSpace(os.Getenv("METRICS_NAMESPACE"))
+	if ns == "" {
+		ns = DefaultMetricsNamespace
+	}
+	if m, err := NewMetrics(MetricsOptions{Namespace: ns, Dimensions: dims}); err == nil {
+		return m
+	} else {
+		logger.Warn("METRICS_NAMESPACE が不正です。既定の名前空間で初期化します",
+			"namespace", ns, "error", err)
+	}
+
+	// DefaultMetricsNamespace と dims は定数なので、ここで失敗することはない。
+	// その不変条件は TestNewMetrics_既定の名前空間なら必ず生成できる で固定している。
+	m, _ := NewMetrics(MetricsOptions{Namespace: DefaultMetricsNamespace, Dimensions: dims})
+	return m
+}
 
 // ── インターフェース ───────────────────────────────────────────
 
@@ -68,13 +104,33 @@ func HandlerWithLogger(publisher SNSPublisher, topicArn string, logger *slog.Log
 		logger = NewLoggerFromEnv(LoggerOptions{})
 	}
 	return func(ctx context.Context, event DeployEvent) (NotifyResult, error) {
+		// メトリクスは 1 回の起動で 1 ドキュメントにまとめるため、呼び出しごとに作る。
+		metrics := newHandlerMetrics(logger)
+		defer func() {
+			// EMF は標準出力へ 1 行書くだけ。ここでの失敗で通知の成否は変えない。
+			if err := metrics.Flush(); err != nil {
+				logger.Warn("メトリクスの出力に失敗しました", "error", err)
+			}
+		}()
+
 		if event.DeployedAt == "" {
 			event.DeployedAt = time.Now().UTC().Format(time.RFC3339)
 		}
 
+		// サービス名・クラスター名・ステータスはディメンションにしない。
+		// サービスとクラスターは値の種類が増え続けるし、ステータスも
+		// 将来 "rollback" などが増えうる。増えた分だけ課金対象のメトリクスが
+		// 作られるので、検索したいだけの値はプロパティへ寄せる。
+		_ = metrics.SetProperty("service", event.Service)
+		_ = metrics.SetProperty("cluster", event.Cluster)
+		_ = metrics.SetProperty("deployStatus", event.Status)
+
 		emoji := "✅"
 		if event.Status != "success" {
 			emoji = "❌"
+			// デプロイ失敗そのものを数える。通知の成否とは別の軸なので
+			// 別メトリクスにしておくと、デプロイ失敗率にアラームを張れる。
+			_ = metrics.Count("DeployFailure", 1)
 		}
 
 		message := fmt.Sprintf(
@@ -90,10 +146,19 @@ func HandlerWithLogger(publisher SNSPublisher, topicArn string, logger *slog.Log
 
 		subject := fmt.Sprintf("[ECS] Deploy %s - %s", event.Status, event.Service)
 
-		// リトライ層へログフックを差し込む（Retrier は値型なのでコピーしてから設定）
+		// リトライ層へログとメトリクスのフックを差し込む
+		// （Retrier は値型なのでコピーしてから設定する。パッケージ変数を
+		//   書き換えると同時実行で干渉するため）。
+		// OnRetry は 1 つしか持てないので、2 つのフックを合成して渡す。
 		r := retrier
-		r.OnRetry = RetryLogHook(logger, RetryOperation)
+		logHook := RetryLogHook(logger, RetryOperation)
+		metricsHook := RetryMetricsHook(metrics, RetryOperation)
+		r.OnRetry = func(attempt int, delay time.Duration, err error) {
+			logHook(attempt, delay, err)
+			metricsHook(attempt, delay, err)
+		}
 
+		stopTimer := metrics.Timer("PublishLatency")
 		out, err := RetryValue(ctx, r, RetryOperation, func(c context.Context) (*sns.PublishOutput, error) {
 			return publisher.Publish(c, &sns.PublishInput{
 				TopicArn: aws.String(topicArn),
@@ -101,6 +166,8 @@ func HandlerWithLogger(publisher SNSPublisher, topicArn string, logger *slog.Log
 				Message:  aws.String(message),
 			})
 		})
+		// 失敗時も所要時間を残す。遅くて落ちたのか即落ちたのかで原因が変わる。
+		_ = stopTimer()
 		if err != nil {
 			logger.Error("SNS への通知に失敗しました",
 				"operation", RetryOperation,
@@ -108,6 +175,7 @@ func HandlerWithLogger(publisher SNSPublisher, topicArn string, logger *slog.Log
 				"status", event.Status,
 				"error", err,
 			)
+			_ = metrics.Count("NotificationError", 1)
 			return NotifyResult{}, fmt.Errorf("sns publish failed: %w", err)
 		}
 
@@ -118,6 +186,7 @@ func HandlerWithLogger(publisher SNSPublisher, topicArn string, logger *slog.Log
 			"status", event.Status,
 			"messageId", aws.ToString(out.MessageId),
 		)
+		_ = metrics.Count("NotificationSuccess", 1)
 
 		return NotifyResult{
 			MessageID: aws.ToString(out.MessageId),

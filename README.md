@@ -118,7 +118,7 @@ GitHub Actions 起動
 | オートスケーリング | Application Auto Scaling（CPU ベース） |
 | 監視 | Amazon CloudWatch Logs |
 | サンプルアプリ | Python 3.11 / Flask |
-| デプロイ通知 Lambda | Go 1.22 / aws-lambda-go / aws-sdk-go-v2 |
+| デプロイ通知 Lambda | Go 1.26 / aws-lambda-go / aws-sdk-go-v2 |
 | テスト | Jest + aws-cdk-lib/assertions / pytest / Go testing |
 
 ---
@@ -152,8 +152,11 @@ aws-cicd-ecs-pipeline/
 ├── lambda_go/
 │   └── deploy-notifier/
 │       ├── main.go         # ECS デプロイ完了 SNS 通知 Lambda（Go）
-│       ├── main_test.go    # ユニットテスト 4件（SNSPublisher インターフェース モック）
-│       └── go.mod          # Go 1.22 / aws-lambda-go / aws-sdk-go-v2
+│       ├── logger.go       # 構造化ロガー（slog ベース）
+│       ├── retry.go        # 指数バックオフ + フルジッターのリトライ
+│       ├── metrics.go      # CloudWatch EMF メトリクス
+│       ├── *_test.go       # ユニットテスト 197 件（カバレッジ 93.6%）
+│       └── go.mod          # Go 1.26 / aws-lambda-go / aws-sdk-go-v2
 ├── docs/
 ├── .gitignore
 ├── CHANGELOG.md
@@ -312,7 +315,24 @@ npm test
 - **ECS Fargate をプライベートサブネット**に配置し、ALB 経由のみでアクセス可能にする本番想定構成
 - **オートスケーリング**（CPU 70% / 最小 desiredCount・最大 ×4）を CDK で宣言的に定義
 - **`RemovalPolicy.RETAIN`** を ECR リポジトリに設定し、スタック削除時もイメージを保持
-- **Go Lambda（deploy-notifier）** を `SNSPublisher` インターフェースで設計し、テスト時は AWS 呼び出しなしでモックに差し替え可能。Go の標準 `testing` パッケージのみで 4件のユニットテストを実現
+- **Go Lambda（deploy-notifier）** を `SNSPublisher` インターフェースで設計し、テスト時は AWS 呼び出しなしでモックに差し替え可能。Go の標準 `testing` パッケージのみで 197 件のユニットテスト（カバレッジ 93.6%）を実現
+- **観測性の3点セット**（構造化ログ / リトライ / EMF メトリクス）を同じ流儀で揃え、`OnRetry` フックで相互に結線。**ユーティリティを置くだけで終わらせない**よう、ハンドラー経由で実際に発火することを確かめる「結線テスト」を別ファイルで固定している
+
+### デプロイ通知 Lambda のメトリクス
+
+CloudWatch EMF（標準出力に 1 行 JSON を書くだけ）で記録する。**`PutMetricData` を呼ばないため、追加の IAM 権限もスロットリングの影響も無い。**
+
+| メトリクス | 単位 | 意味 |
+|---|---|---|
+| `NotificationSuccess` | Count | SNS 通知に成功した |
+| `NotificationError` | Count | リトライし切っても SNS 通知に失敗した |
+| `DeployFailure` | Count | デプロイ自体が失敗した（通知の成否とは別軸） |
+| `PublishLatency` | Milliseconds | SNS Publish の所要時間（失敗時も記録） |
+| `RetryAttempt` / `RetryDelay` / `RetryAttemptNumber` | Count / Milliseconds / Count | リトライの発生状況 |
+
+- 名前空間は `METRICS_NAMESPACE` で上書きできる（既定 `AwsCicdEcsPipeline/DeployNotifier`）。不正な値でも通知は止めず、既定値へ倒して継続する
+- **ディメンションは `Handler` の 1 つだけ。** サービス名・クラスター名・デプロイ結果は値の種類が増え続けるため、課金対象のメトリクスが増殖しないようプロパティ（`service` / `cluster` / `deployStatus`）として持たせている
+- **`DeployFailure` を通知の成否と分けている**ので、「デプロイ失敗率」に直接アラームを張れる
 
 ---
 
